@@ -4,16 +4,16 @@ OCR Worker - Background thread for PDF OCR processing
 
 import re
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QThread, Signal
 from components.ocr.base import OcrEngineUnavailable
 from components.pdf_ocr import PdfOcrProcessor
 
 
-class OCRWorker(QObject):
+class OCRWorker(QThread):
     """Worker class to run OCR in a background thread"""
 
     progress = Signal(str)  # Progress message
-    finished = Signal(str)  # Completed with extracted text
+    succeeded = Signal(str)  # Completed with extracted text
     error = Signal(str)     # Error message
 
     def __init__(self, pdf_path: str, languages: list[str] | None = None):
@@ -56,7 +56,7 @@ class OCRWorker(QObject):
                 return
 
             # Success!
-            self.finished.emit(text)
+            self.succeeded.emit(text)
 
         except InterruptedError:
             # Worker was asked to stop — exit silently without emitting signals

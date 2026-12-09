@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTextEdit, QFileDialog, QMessageBox, QComboBox
 )
-from PySide6.QtCore import Qt, Signal, QThread, QTimer, QSize
+from PySide6.QtCore import Qt, Signal, Slot, QTimer, QSize
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QPalette
 
 from components.ocr_worker import OCRWorker
@@ -264,7 +264,6 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.current_file = None
         self.ocr_thread = None
-        self.ocr_worker = None
 
         # Query the platform engine once; the language list depends on the OS
         # version, so it is never hardcoded.
@@ -455,17 +454,13 @@ class MainWindow(QMainWindow):
         return [code] if code else None
 
     def _set_controls_enabled(self, enabled: bool):
-        """Enable or disable the four interactive controls together.
-
-        Keeps start_ocr_btn, open_btn, language_combo, and the drop zone's
-        drop-acceptance in one consistent state, so no exit path -- success,
-        error, or a failed-cleanup early return -- can strand a subset of
-        them disabled while the rest of the window looks usable.
-        """
+        """Keep file selection and OCR actions disabled until cleanup."""
         self.start_ocr_btn.setEnabled(enabled)
         self.open_btn.setEnabled(enabled)
         self.language_combo.setEnabled(enabled)
         self.drop_zone.setAcceptDrops(enabled)
+        self.retry_btn.setEnabled(enabled)
+        self.start_over_btn.setEnabled(enabled)
 
     def _open_file_dialog(self):
         """Open file picker dialog"""
@@ -487,21 +482,7 @@ class MainWindow(QMainWindow):
         and file-picker button, are not disabled by
         _set_controls_enabled(False) while a run is active.
         """
-        if self.ocr_thread is None:
-            return False
-        try:
-            return self.ocr_thread.isRunning()
-        except RuntimeError:
-            # self.ocr_thread is a Python wrapper around a QThread whose
-            # underlying C++ object has already been deleted (deleteLater()
-            # fired -- see the wiring in _start_ocr()) but the attribute
-            # itself was not reset in time to observe that. A deleted
-            # QThread cannot possibly still be running, so treat this the
-            # same as "no thread at all" rather than letting the exception
-            # propagate out of a slot, where PySide only prints it to
-            # stderr (invisible inside a packaged .app) and leaves the
-            # caller's control flow silently broken.
-            return False
+        return self.ocr_thread is not None
 
     def open_file(self, file_path: str):
         """Load a PDF for OCR. Public entry point used by drag-drop, the file
@@ -546,109 +527,44 @@ class MainWindow(QMainWindow):
         self.open_file(file_path)
 
     def _start_ocr(self):
-        """Start OCR processing in background thread"""
-        if not self.current_file:
+        """Start one OCR run on a background thread."""
+        if not self.current_file or self._is_ocr_running():
             return
 
-        # Clean up any previous thread before starting a new one. Routed
-        # through _is_ocr_running() rather than calling isRunning() directly
-        # here, so this guard gets the same defensiveness against a deleted
-        # QThread wrapper as open_file()'s guard does.
-        if self._is_ocr_running():
-            # Ask the worker to stop cooperatively first
-            if self.ocr_worker is not None:
-                self.ocr_worker.request_stop()
-            self.ocr_thread.quit()
-            if not self.ocr_thread.wait(5000):
-                print(
-                    f"WARNING: OCR thread (id={int(self.ocr_thread.currentThreadId())}) "
-                    "did not stop within 5 s — calling terminate(). "
-                    "This may leak platform resources."
-                )
-                self.ocr_thread.terminate()
-                if not self.ocr_thread.wait(5000):
-                    print(
-                        "ERROR: OCR thread did not terminate within 5 s after "
-                        "terminate(). Aborting new OCR to avoid undefined state."
-                    )
-                    # The stuck worker's run() exits via InterruptedError,
-                    # which emits no signal, so neither _on_ocr_success nor
-                    # _on_ocr_error will ever fire to re-enable the controls
-                    # the previous _start_ocr() call disabled. Re-enable them
-                    # here so the window isn't left permanently unusable.
-                    self._set_controls_enabled(True)
-                    self.progress_label.setText(
-                        "The previous OCR run could not be stopped. Please try again."
-                    )
-                    self.progress_label.setStyleSheet(_status_style(TEXT, ERR))
-                    self.progress_label.show()
-                    return
-
-        # Disable buttons during processing
         self._set_controls_enabled(False)
-
-        # Show progress
         self.progress_label.setText("Converting PDF to images...")
         self.progress_label.setStyleSheet(_status_style(ACCENT, ACCENT))
         self.progress_label.show()
 
-        # Create worker thread
-        self.ocr_thread = QThread()
-        self.ocr_worker = OCRWorker(self.current_file, languages=self._selected_languages())
-        self.ocr_worker.moveToThread(self.ocr_thread)
-        thread = self.ocr_thread  # local alias for the closure below
+        thread = OCRWorker(self.current_file, languages=self._selected_languages())
+        thread.progress.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
+        thread.succeeded.connect(self._on_ocr_success, Qt.ConnectionType.QueuedConnection)
+        thread.error.connect(self._on_ocr_error, Qt.ConnectionType.QueuedConnection)
+        thread.finished.connect(self._on_ocr_thread_finished, Qt.ConnectionType.QueuedConnection)
+        self.ocr_thread = thread
+        thread.start()
 
-        # Connect signals
-        self.ocr_thread.started.connect(self.ocr_worker.run)
-        self.ocr_worker.progress.connect(self._on_progress)
-        self.ocr_worker.finished.connect(self._on_ocr_success)
-        self.ocr_worker.error.connect(self._on_ocr_error)
-        self.ocr_worker.finished.connect(self.ocr_thread.quit)
-        self.ocr_worker.error.connect(self.ocr_thread.quit)
-        self.ocr_worker.finished.connect(self.ocr_worker.deleteLater)
-        self.ocr_worker.error.connect(self.ocr_worker.deleteLater)
-        self.ocr_thread.finished.connect(self.ocr_thread.deleteLater)
+    @Slot()
+    def _on_ocr_thread_finished(self):
+        # Keep the thread wrapper alive until the OS thread has exited.
+        # Release it on the GUI thread that created it.
+        self.ocr_thread.wait()
+        self.ocr_thread = None
+        self._set_controls_enabled(True)
 
-        def _clear_ocr_thread_reference():
-            """Drop self.ocr_thread once QThread's own 'finished' signal
-            proves the managed thread has genuinely stopped -- see the
-            long comment on this connection, below, for why this cannot be
-            done from _on_ocr_success()/_on_ocr_error() instead, and why a
-            closure over `thread` is used rather than a plain bound method
-            relying on self.sender() (confirmed experimentally to return
-            None for this connection, since it is a Python-level slot
-            invoked through a queued cross-thread delivery, not a real Qt
-            meta-slot that Qt's sender-tracking recognizes)."""
-            # A subsequent _start_ocr() call may already have replaced
-            # self.ocr_thread with a new QThread by the time this
-            # (possibly delayed) signal is delivered -- only ever clear
-            # our own reference to *this* thread, never a newer one.
-            if self.ocr_thread is thread:
-                self.ocr_thread = None
+    @Slot()
+    def stop_ocr(self):
+        """Stop the active run before the application exits."""
+        if self.ocr_thread is not None:
+            self.ocr_thread.request_stop()
+            self.ocr_thread.wait()
 
-        # Clearing self.ocr_thread happens here, tied to QThread's own
-        # "the managed thread has actually stopped" signal, rather than in
-        # _on_ocr_success()/_on_ocr_error(). Those two are connected to the
-        # same worker.finished/error signal *ahead of* self.ocr_thread.quit()
-        # a few lines above -- a cross-thread queued connection delivered in
-        # FIFO order -- so by the time either slot runs, quit() has not even
-        # been dispatched yet, let alone taken effect. Clearing
-        # self.ocr_thread there would drop the last Python reference to a
-        # QThread wrapper while Qt still considers the underlying thread
-        # running, which cascades into deleting a still-running QThread's
-        # C++ object -- verified experimentally to abort the whole process
-        # ("QThread: Destroyed while thread is still running") rather than
-        # merely log a warning. QThread.finished only fires once the
-        # managed thread has actually stopped, so clearing here is safe.
-        self.ocr_thread.finished.connect(_clear_ocr_thread_reference)
-
-        # Start processing
-        self.ocr_thread.start()
-
+    @Slot(str)
     def _on_progress(self, message: str):
         """Update progress message"""
         self.progress_label.setText(message)
 
+    @Slot(str)
     def _on_ocr_success(self, text: str):
         """Handle successful OCR completion"""
         self.progress_label.setText("OCR completed successfully!")
@@ -660,19 +576,7 @@ class MainWindow(QMainWindow):
         self.copy_btn.show()
         self.start_over_btn.show()
 
-        # Re-enable controls
-        self._set_controls_enabled(True)
-
-        # Clear our reference to the worker, now that it is done -- safe
-        # here because worker.deleteLater() (connected in _start_ocr(),
-        # ahead of this slot on the same signal) already ran synchronously
-        # as a direct, same-thread connection by the time this slot is
-        # even reachable, so the worker's fate is already sealed either
-        # way. self.ocr_thread is deliberately NOT cleared here -- see the
-        # comment on the ocr_thread.finished connection in _start_ocr() for
-        # why doing so from this slot would be unsafe.
-        self.ocr_worker = None
-
+    @Slot(str)
     def _on_ocr_error(self, error_msg: str):
         """Handle OCR error"""
         self.progress_label.setText(f"Error: {error_msg}")
@@ -681,13 +585,6 @@ class MainWindow(QMainWindow):
         # Show retry buttons
         self.retry_btn.show()
         self.start_over_btn.show()
-
-        # Re-enable controls
-        self._set_controls_enabled(True)
-
-        # See the matching comment in _on_ocr_success() for why only the
-        # worker reference is cleared here.
-        self.ocr_worker = None
 
     def _copy_to_clipboard(self):
         """Copy text to clipboard (works on macOS, Linux, Windows)"""
@@ -715,20 +612,6 @@ class MainWindow(QMainWindow):
     def _start_over(self):
         """Reset to initial state"""
         self.current_file = None
-
-        # Defensive: self.ocr_worker is normally already cleared by
-        # _on_ocr_success()/_on_ocr_error() by the time Start Over is
-        # reachable, but reset it unconditionally here too. self.ocr_thread
-        # is handled the same way, but ONLY if _is_ocr_running() reports it
-        # as not running -- unconditionally nulling it here has the same
-        # hazard documented on the ocr_thread.finished connection in
-        # _start_ocr(): it could drop the last Python reference to a
-        # QThread Qt still considers running, which aborts the process
-        # rather than merely leaving a harmless stale reference for
-        # _is_ocr_running() to catch defensively.
-        self.ocr_worker = None
-        if self.ocr_thread is not None and not self._is_ocr_running():
-            self.ocr_thread = None
 
         # Reset drop zone
         self.drop_zone.reset_to_idle()
