@@ -340,6 +340,7 @@ def main():
     
     window = MainWindow()
     app.set_window(window)
+    app.aboutToQuit.connect(window.stop_ocr)
 
     # Windows and Linux pass the file in argv; macOS uses the FileOpen event above.
     for argument in sys.argv[1:]:

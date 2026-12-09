@@ -3,7 +3,7 @@
 IMPORTANT bug found in the whole-branch review: PdfOcrProcessor._process_page()
 used to catch every exception, including a missing OCR engine, and record it
 as ordinary page text (`[OCR Error: tesseract is not installed...]`).
-OCRWorker.run() then saw non-empty extracted text and emitted `finished`, so
+OCRWorker.run() then saw non-empty extracted text and emitted `succeeded`, so
 the UI reported "OCR completed successfully!" on every page of a document
 that was never actually OCR'd.
 
@@ -12,17 +12,15 @@ failure -- the OCR backend itself being unusable, not a single bad page --
 propagate out of PdfOcrProcessor.process() entirely (see
 components/pdf_ocr.py's _process_page()). These tests exercise the other
 half of that fix: OCRWorker.run()'s existing exception handling must turn an
-escaped OcrEngineUnavailable into an `error` signal, not a `finished` one,
+escaped OcrEngineUnavailable into an `error` signal, not a `succeeded` one,
 while a plain per-page exception (already covered at the PdfOcrProcessor
 level in test_pdf_ocr.py) still results in a successful, contained run here
 too.
 
-No QThread is used -- OCRWorker.run() is called directly, synchronously, in
+No background thread is started. OCRWorker.run() is called directly, synchronously, in
 the test's own thread. Its signal connections are then plain same-thread
 (direct) connections, so no event loop is needed to observe them.
 """
-
-from PySide6.QtWidgets import QApplication
 
 from components.ocr.base import OcrEngineUnavailable
 from components.ocr_worker import OCRWorker
@@ -62,8 +60,8 @@ def _run_worker(pdf_path, engine, monkeypatch):
     monkeypatch.setattr("components.ocr.get_engine", lambda: engine)
 
     worker = OCRWorker(str(pdf_path))
-    results = {"finished": None, "error": None}
-    worker.finished.connect(lambda text: results.__setitem__("finished", text))
+    results = {"succeeded": None, "error": None}
+    worker.succeeded.connect(lambda text: results.__setitem__("succeeded", text))
     worker.error.connect(lambda msg: results.__setitem__("error", msg))
 
     worker.run()
@@ -78,16 +76,16 @@ def test_a_page_level_failure_is_contained_and_the_run_still_succeeds(
     results = _run_worker(multipage_pdf, _PageFailureThenOkEngine(), monkeypatch)
 
     assert results["error"] is None, "a contained per-page failure must not be reported as a run error"
-    assert results["finished"] is not None
-    assert "[OCR Error" in results["finished"]
-    assert "recovered text" in results["finished"]
+    assert results["succeeded"] is not None
+    assert "[OCR Error" in results["succeeded"]
+    assert "recovered text" in results["succeeded"]
 
 
 def test_engine_unavailable_aborts_the_run_and_reports_an_error(sample_pdf, monkeypatch, qapp):
 
     results = _run_worker(sample_pdf, _UnavailableEngine(), monkeypatch)
 
-    assert results["finished"] is None, (
+    assert results["succeeded"] is None, (
         "an unavailable OCR engine must never be reported as a successful run"
     )
     assert results["error"] is not None
